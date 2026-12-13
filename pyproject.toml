@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fork-on-fail"
+version = "0.1.0"
+description = "Zero-dependency Fork-on-Failure parallel search loop for coding agents — beats 8-turn sequential debugging on pass rate, raw & cached API cost, and latency."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "ClearSpring" }]
+dependencies = []
+
+[tool.setuptools]
+py-modules = ["fork_on_fail"]

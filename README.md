@@ -1,4 +1,6 @@
-# Stop Debugging Sequentially: Fork-on-Fail Coding Trees Beat 8-Turn Agents on Accuracy, Cost, and Latency
+# Stop Debugging Sequentially: Warm-Cache Fork-on-Fail Trees Beat 8-Turn Agents on Accuracy, Cost, and Latency
+
+**Paper:** [PDF (`paper/main.pdf`)](paper/main.pdf) · [LaTeX Source (`paper/main.tex`)](paper/main.tex) · [Summary (`paper/draft.md`)](paper/draft.md) · **Drop-in Code:** [`fork_on_fail.py`](fork_on_fail.py)
 
 > **TL;DR:** Across **3 open coding/general models** (`Qwen2.5-Coder-14B`, `Meta-Llama-3.1-8B-Instruct`, `Qwen3-8B` non-thinking) and **379–381 verified real Python tasks** (`BigCodeBench-Hard`, `HumanEval+`, `CanItEdit`; **`N = 1,140`** task-model evaluations, strictly capped at `B = 8` LLM calls), replacing a standard 8-turn sequential debugging loop (`1×8`, greedy or sampled) with a **15-line 3-way Fork-on-Failure loop (`1 + 3 + 3 + 1 = 8`)** simultaneously:
 > - **Increases pass@8:** **`+4.49 pp`** over greedy `1×8` (task-clustered `p = 0.000005`, 95% CI `[+2.64, +6.33] pp`), **`+3.52 pp`** over sampled `1×8` (`p = 0.000064`), and **`+5.98 pp`** over pure parallel `pass@8` (`p < 10⁻⁷`).

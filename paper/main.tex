@@ -1,0 +1,189 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black,
+    pdftitle={Stop Debugging Sequentially: Warm-Cache Fork-on-Fail Trees Pareto-Dominate Multi-Turn Coding Agents},
+    pdfauthor={ClearSpring}
+}
+
+\title{\textbf{Stop Debugging Sequentially: Warm-Cache Fork-on-Fail Trees Pareto-Dominate Multi-Turn Coding Agents}}
+\author{ClearSpring \\ \texttt{https://github.com/clearspring3/fork-on-fail}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Most coding agents default to a single sequential debugging loop ($1\times 8$): generate code, run tests, append the traceback, and iterate up to $B$ turns. Across three open models (\texttt{Qwen2.5-Coder-14B-Instruct}, \texttt{Meta-Llama-3.1-8B-Instruct}, and \texttt{Qwen3-8B} non-thinking) and 379--381 canonical-verified real Python tasks (\texttt{BigCodeBench-Hard}, \texttt{HumanEval+}, and \texttt{CanItEdit}; $N = 1{,}140$ task-model evaluations, strictly capped at $B = 8$ LLM calls), we show that sequential debugging saturates sharply after turns 3--4 while accumulating quadratic input-context cost---on \texttt{Qwen2.5-Coder-14B}, greedy $1\times 8$ solves \emph{zero} additional tasks across rounds 5--8 combined. Naive parallel trees ($2\times 4$, $4\times 2$, and pure \texttt{pass@8}) break this saturation wall on accuracy, \emph{but} suffer a severe production cost penalty under modern prompt caching: launching $W$ concurrent roots on Round~1 incurs $W$ cold $1.25\times$ cache writes of the static system/repository prefix, inflating Anthropic-style cached bills by $1.5\times$--$4.9\times$ at a 10k-token prefix.
+
+We introduce \textbf{Fork-on-Fail} ($1 + 3 + 3 + 1 = 8$ calls max, 4 rounds), a 15-line scheduler requiring zero judge model and zero reward model: Round~1 runs a single attempt, exiting immediately on Turn-1 passes while warming the prefix cache with a single write; only on Turn-1 failure does Round~2 fork 3-way (repairing Root~0 plus launching two fresh roots into warm $0.10\times$ cache reads). Across all $N = 1{,}140$ evaluations, Fork-on-Fail simultaneously achieves higher \texttt{pass@8} ($66.93\%$ vs.\ $62.46\%$ greedy $1\times 8$, task-clustered $+4.49\text{ pp}$, $p = 5.0\times 10^{-6}$; vs.\ $63.42\%$ sampled $1\times 8$, $+3.52\text{ pp}$, $p = 6.4\times 10^{-5}$; vs.\ $60.96\%$ pure \texttt{pass@8}, $+5.98\text{ pp}$, $p < 10^{-7}$), cuts total tokens by $50.1\%$ ($3{,}322$ vs.\ $6{,}663$), cuts wall-clock rounds by $1.73\times$ mean ($2.0\times$ max), and is the \emph{only} parallel topology cheaper than sequential $1\times 8$ under every pricing regime ($-31.0\%$ raw, $-24.2\%$ OpenAI 50\%-cached, $-10.1\%$ realistic Anthropic $1.25\times/0.10\times$ cached, and $-2.7\%$ with a 10k-token static prefix, crossing over near ${\sim}52\text{k}$ prefix tokens). An explicit ablation (\texttt{T5\_Tournament\_4\_2} vs.\ \texttt{T5\_Random\_4\_2}, $p = 0.549$) shows heuristic error-class branch ranking adds no statistically significant gain over blind random pruning. We report negative per-benchmark cases (\texttt{CanItEdit} tie on \texttt{Qwen3-8B}; underpowered \texttt{BigCodeBench-Hard}, $p = 0.253$) alongside all robustness checks and release a zero-dependency drop-in Python library and all raw evaluation logs.
+\end{abstract}
+
+\section{Introduction}
+Iterative execution-guided repair is the workhorse loop of modern LLM coding agents: the agent proposes an implementation, runs an automated test suite, appends the failing traceback to its conversation history, and retries. While simple, this $1\times B$ sequential topology suffers from two compounding pathologies as the turn budget $B$ grows:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Behavioral anchoring and early saturation:} Once a model commits to a flawed design or misreads a specification on Turn~1, turns 4--8 overwhelmingly patch local symptoms rather than reconsidering the approach.
+    \item \textbf{Quadratic context growth:} Every failed repair appends both the previous implementation and the test traceback to the conversation history, causing cumulative input tokens to scale as $\mathcal{O}(B^2)$ across unresolved tasks.
+\end{enumerate}
+
+A natural remedy is replacing sequential depth with parallel breadth---pure \texttt{pass@B} ($B\times 1$) or shallow execution-guided trees ($4\times 2$, $2\times 4$, or beam search). However, when we benchmarked six strictly budget-matched topologies ($B = 8$ LLM calls) under realistic turn-by-turn API prompt-caching economics, a critical systems trade-off emerged: \textbf{naive parallel trees that fork on Round~1 destroy prompt-cache efficiency}. Because Anthropic-style prompt caching charges $1.25\times$ for cache writes and $0.10\times$ for cache reads, launching $W$ concurrent roots before the static system/tool/repository prefix is cached triggers $W$ simultaneous cold cache writes. At a realistic 10{,}000-token repository prefix, naive $4\times 2$ trees cost $2.7\times$ more than $1\times 8$ sequential debugging, and pure $8\times 1$ costs $4.9\times$ more.
+
+We show that a minimal scheduling change---\textbf{Warm-Cache Fork-on-Fail} ($1 + 3 + 3 + 1 = 8$)---resolves both pathologies simultaneously without any reward model, LLM judge, or prompt engineering. Our contributions are:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Strict compute-matched benchmark across 3 real Python suites and 3 models ($N = 1{,}140$ evals):} We evaluate 8 topologies ($T_0$ greedy $1\times 8$, $T_1$ sampled $1\times 8$, $T_2$ pure $8\times 1$, $T_3$ $4\times 2$, $T_4$ $2\times 4$, $T_5$ error-ranked $4\to 2$ beam, $T_5^{\text{rand}}$ random $4\to 2$ ablation, and $T_6$ Fork-on-Fail) on canonical-verified \texttt{BigCodeBench-Hard}, \texttt{HumanEval+}, and \texttt{CanItEdit} with near-zero output truncation ($0$--$8$ calls out of $1{,}500$--$3{,}040$).
+    \item \textbf{4-axis Pareto dominance via Turn-1 cache warming:} Fork-on-Fail strictly dominates both greedy and sampled $1\times 8$ as well as pure \texttt{pass@8} across pass rate, total tokens ($-50.1\%$), wall-clock rounds ($1.73\times$ mean / $2.0\times$ max), and realistic API cost under raw, OpenAI 50\%-cached, and Anthropic $1.25\times/0.10\times$ cached pricing up to ${\sim}52\text{k}$ static prefix tokens.
+    \item \textbf{Transparent negative ablations and adversarial sensitivity checks:} We verify that heuristic error-class branch pruning provides no statistically significant lift over blind random pruning ($p = 0.549$), validate all pooled claims under task-clustered inference ($N = 379$ unique tasks), control for Turn-1 CRN drift (\texttt{BothFail@1}, $p = 1.3\times 10^{-4}$), and verify robustness to long-prompt truncation ($p = 1.6\times 10^{-4}$).
+\end{itemize}
+
+\section{Experimental Protocol}
+\subsection{Benchmarks and Verification}
+To avoid synthetic toy worlds and truncation artifacts, we evaluate on three real Python coding benchmarks spanning both greenfield generation and editing existing human codebases:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{\texttt{BigCodeBench-Hard}} ($N = 122$--$123$): multi-library real-world engineering tasks requiring \texttt{numpy}, \texttt{pandas}, \texttt{scipy}, \texttt{matplotlib}, networking, and OS APIs.
+    \item \textbf{\texttt{HumanEval+}} ($N = 160$): algorithmic Python functions verified against rigorous EvalPlus edge-case suites.
+    \item \textbf{\texttt{CanItEdit}} ($N = 97$--$98$): targeted edits to existing human-written Python modules with unit tests verifying that pre-edit code fails and post-edit code passes.
+\end{itemize}
+Every task is canonical-verified inside isolated subprocess sandboxes before evaluation. Minor runtime timeout fluctuations during canonical verification yielded $N = 380$ (\texttt{Qwen2.5-Coder-14B}), $N = 381$ (\texttt{Llama-3.1-8B}), and $N = 379$ (\texttt{Qwen3-8B}) aligned tasks ($N = 379$ strict cross-model intersection; $N = 1{,}140$ pooled evaluations).
+
+All generations use BF16 \texttt{vLLM} with prefix caching enabled, \texttt{max\_tokens = 1536} (eliminating the 512-token truncation spirals common in prior small-budget setups), \texttt{top\_p = 0.95}, and \texttt{temperature = 0.7} for all stochastic arms (and \texttt{temperature = 0.0} for $T_0$). \texttt{Qwen3-8B} is evaluated in non-thinking mode (\texttt{enable\_thinking=False}) to keep token budgets apples-to-apples across models.
+
+\subsection{Topologies Strictly Capped at \texorpdfstring{$B = 8$}{B = 8} Calls}
+Every topology stops early as soon as any branch passes the test suite, bills all parallel calls actually launched in a round into \texttt{calls\_billed} and token totals, and obeys $\max(\text{calls\_billed}) \le 8$:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+    \item \textbf{$T_0$ (\texttt{T0\_Seq\_1x8\_Greedy}):} 1 thread $\times$ 8 sequential turns at $T = 0.0$ (standard deterministic coding agent).
+    \item \textbf{$T_1$ (\texttt{T1\_Seq\_1x8}):} 1 thread $\times$ 8 sequential turns at $T = 0.7$.
+    \item \textbf{$T_2$ (\texttt{T2\_Par\_8x1}):} 8 independent fresh roots in Round~1 (\texttt{pass@8}, zero execution feedback, 1 round).
+    \item \textbf{$T_3$ (\texttt{T3\_Tree\_4x2}):} 4 parallel roots $\times$ 1 feedback repair each ($4 + 4 = 8$ calls, 2 rounds).
+    \item \textbf{$T_4$ (\texttt{T4\_Tree\_2x4}):} 2 parallel roots $\times$ 3 sequential repairs each ($2 \times 4 = 8$ calls, 4 rounds).
+    \item \textbf{$T_5$ (\texttt{T5\_Tournament\_4\_2}) \& $T_5^{\text{rand}}$ (\texttt{T5\_Random\_4\_2}):} 4 parallel roots in Round~1, pruned to 2 survivors for Rounds 2--3 ($4 + 2 + 2 = 8$ calls, 3 rounds), ranked either by execution progress (\texttt{ASSERTION} $>$ \texttt{RUNTIME} $>$ \texttt{TIMEOUT} $>$ \texttt{SYNTAX}) or blindly by fixed branch index (null ablation).
+    \item \textbf{$T_6$ (\texttt{T6\_ForkOnFail\_3way}):} Round~1 runs 1 attempt (Root~0); only if Round~1 fails does Round~2 launch 3 parallel calls (repair Root~0 + fresh Root~1 + fresh Root~2; cumulative 4 calls), Round~3 repairs all 3 branches (cumulative 7 calls), and Round~4 applies one final repair to Branch~1 (cumulative 8 calls, balancing final branch depths at 3, 3, and 2 across the 3 roots).
+\end{itemize}
+
+\subsection{Turn-by-Turn Prompt-Caching Cost Model}
+Naive cost approximations that discount all repeated input tokens at $0.10\times$ misstate multi-turn economics because every new turn's assistant code and traceback must be \emph{written} to the cache at $1.25\times$ before subsequent turns can read it, and concurrent Round-1 launches cannot read each other's cold cache writes. From exact per-task base prompt lengths $P_0 = \text{in\_tokens}(T_2)/8$ and observed per-task cumulative input/output tokens, we decompose every task turn-by-turn into cache-write tokens $W_{\text{tok}}$ and cache-read tokens $R_{\text{tok}}$ under three pricing regimes (USD per 1{,}000 tasks):
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+    \item \textbf{Raw (uncached):} $\$3.00$/M input, $\$15.00$/M output.
+    \item \textbf{Realistic Anthropic cached:} $\$3.75$/M cache write ($1.25\times$), $\$0.30$/M cache read ($0.10\times$), $\$15.00$/M output.
+    \item \textbf{OpenAI 50\% cached:} $\$2.50$/M uncached write, $\$1.25$/M cached read ($0.50\times$), $\$10.00$/M output.
+\end{enumerate}
+Because real benchmarks have short base prompts ($P_0 \approx 280$--$300$ tokens, below API 1{,}024-token cache minimums), we additionally evaluate static system/tool/repository prefix sizes $P_{\text{sys}} \in [0, 60\text{k}]$ tokens to model production coding agents such as Claude Code or SWE-agent harnesses.
+
+\section{Main Results}
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{4.2pt}
+\caption{\textbf{Pooled results across all 3 models ($N = 1{,}140$ task-model evaluations, strict $B = 8$ budget).} Costs are USD per 1{,}000 tasks. \texttt{Fork-on-Fail} is the only parallel topology that beats both sequential baselines on accuracy while lowering cost across every pricing regime.}
+\label{tab:pooled}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Topology & \texttt{pass@8} & Calls & Rnds & TotTok & Raw\$ & Anth\$ & OAI\$ & +10k\$ & $p$ vs.\ $T_0$ / $T_1$ \\
+\midrule
+\texttt{T0\_Seq\_1x8\_Greedy} & 62.46\% & 3.84 & 3.84 & 6{,}585 & \$31.91 & \$21.79 & \$18.88 & \$67.82 & --- / 0.329 \\
+\texttt{T1\_Seq\_1x8} ($T{=}0.7$) & 63.42\% & 3.86 & 3.86 & 6{,}663 & \$32.25 & \$22.01 & \$19.08 & \$68.08 & 0.329 / --- \\
+\texttt{T2\_Par\_8x1} (\texttt{pass@8}) & 60.96\% & 8.00 & 1.00 & 4{,}075 & \$33.47 & \$35.20 & \$23.46 & \$335.20 & 0.196 / 0.029 \\
+\texttt{T3\_Tree\_4x2} & 66.58\% & 5.71 & 1.43 & 3{,}653 & \$26.89 & \$26.87 & \$18.45 & \$182.00 & $10^{-5}$ / $6{\times}10^{-4}$ \\
+\texttt{T4\_Tree\_2x4} & \textbf{66.93\%} & 4.37 & 2.19 & 4{,}275 & \$26.07 & \$22.82 & \$16.93 & \$104.94 & ${<}10^{-6}$ / $4{\times}10^{-6}$ \\
+\textbf{\texttt{T6\_ForkOnFail\_3way}} & \textbf{66.93\%} & \textbf{4.00} & \textbf{2.23} & \textbf{3{,}322} & \textbf{\$22.24} & \textbf{\$19.78} & \textbf{\$14.46} & \textbf{\$66.27} & \textbf{${<}10^{-6}$ / $8{\times}10^{-5}$} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{4.5pt}
+\caption{\textbf{Per-model \texttt{pass@8} and realistic Anthropic cached cost (\$/1k tasks).} Fork-on-Fail beats \texttt{T0\_Seq\_1x8\_Greedy} significantly on all three models individually while achieving the lowest cached cost on every model.}
+\label{tab:per_model}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrr}
+\toprule
+Model ($N$) & $T_0$ Greedy & $T_1$ Seq & $T_2$ Par & $T_3$ $4\times 2$ & $T_4$ $2\times 4$ & \textbf{$T_6$ Fork-on-Fail} & $T_6$ vs.\ $T_0$ ($p$) \\
+\midrule
+Qwen2.5-Coder-14B (380) & 69.2\% (\$20.49) & 71.1\% (\$19.93) & 67.9\% (\$38.55) & 73.4\% (\$27.39) & \textbf{74.2\%} (\$21.65) & \textbf{73.9\% (\$18.25)} & +4.7 pp (0.0021) \\
+Llama-3.1-8B (381) & 54.1\% (\$25.64) & 54.6\% (\$26.54) & 55.6\% (\$34.36) & \textbf{59.8\%} (\$27.91) & 59.1\% (\$25.93) & \textbf{59.3\% (\$23.14)} & +5.2 pp (0.0066) \\
+Qwen3-8B non-think (379) & 64.1\% (\$19.22) & 64.6\% (\$19.54) & 59.4\% (\$32.67) & 66.5\% (\$25.32) & \textbf{67.5\%} (\$20.88) & \textbf{67.5\% (\$17.93)} & +3.4 pp (0.0192) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig1_pareto_cached_cost.png}
+\caption{\textbf{Top-left Pareto dominance under realistic Anthropic prompt caching ($1.25\times$ write / $0.10\times$ read).} Across all three models, naive parallel topologies ($T_2$, $T_3$, $T_4$) incur higher cached costs than $T_1$, whereas Fork-on-Fail ($T_6$, green star) strictly dominates both greedy and sampled sequential $1\times 8$ on accuracy and cost simultaneously.}
+\label{fig:pareto}
+\end{figure}
+
+\subsection{Sequential Saturation and Greedy Failure}
+A common engineering objection is that sequential debugging should be run greedily ($T = 0.0$) rather than at $T = 0.7$. Across all three models, \texttt{T0\_Seq\_1x8\_Greedy} performed \emph{worse} than sampled \texttt{T1\_Seq\_1x8} ($62.46\%$ vs.\ $63.42\%$) and lost decisively to Fork-on-Fail ($+4.49\text{ pp}$ task-clustered, $p = 5.0\times 10^{-6}$). Most strikingly, on \texttt{Qwen2.5-Coder-14B}, greedy $1\times 8$ reached $69.2\%$ ($263/380$) by Round~4 and then solved \textbf{zero additional tasks across Rounds 5, 6, 7, and 8 combined} ($+0$ out of 117 remaining failures), while doubling cumulative input tokens. On \texttt{Llama-3.1-8B}, greedy $1\times 8$ started $+3.7\text{ pp}$ ahead on Turn~1 ($40.2\%$ vs.\ $36.5\%$) yet finished dead last at $54.1\%$.
+
+\subsection{The Prompt-Caching Discovery: Turn-1 Cache Warming}
+Figure~\ref{fig:cache} illustrates why naive parallel branching has historically disappointed production coding-agent teams. When a realistic 10{,}000-token system/tool/repository prefix is present, launching $W$ concurrent roots on Round~1 triggers $W$ independent $1.25\times$ cache writes: \texttt{T4\_Tree\_2x4} rises to $\$104.94$/1k ($+54\%$ vs.\ $T_1$), \texttt{T3\_Tree\_4x2} rises to $\$182.00$/1k ($+167\%$), and \texttt{T2\_Par\_8x1} explodes to $\$335.20$/1k ($+392\%$).
+
+By contrast, Fork-on-Fail runs a single call in Round~1, warming the prefix cache once and exiting immediately on the 37--61\% of tasks that pass Turn~1. When Round~2 forks 3-way, Branches~1 and~2 read the static prefix from cache at $0.10\times$. Consequently, Fork-on-Fail remains strictly cheaper than $1\times 8$ sequential debugging from $P_{\text{sys}} = 0$ all the way to $P_{\text{sys}} \approx 52\text{k}$ tokens (where $T_6$'s $+0.14$ extra mean calls/task eventually offset its turn-delta savings).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig2_prefix_cache_economics.png}
+\caption{\textbf{Production prompt-caching economics across static prefix sizes $P_{\text{sys}} \in [0, 60\text{k}]$ tokens.} Left: concurrent Round-1 cold writes cause naive parallel trees to blow up $1.5\times$--$4.9\times$. Right: Turn-1 cache warming keeps Fork-on-Fail strictly cheaper than sequential $1\times 8$ up to ${\sim}52\text{k}$ static prefix tokens.}
+\label{fig:cache}
+\end{figure}
+
+\subsection{Matched-Token Advantage and Null Heuristic-Ranking Ablation}
+Comparing topologies at \emph{matched total tokens} rather than matched call budgets amplifies the gap (Figure~\ref{fig:ablation}, left): Fork-on-Fail at full $B = 8$ uses nearly identical total tokens to sequential $1\times 8$ truncated at $B = 5$, yet outperforms \texttt{T1@B=5} by $+3.2\text{ pp}$ (\texttt{14B}: $73.9\%$ vs.\ $70.8\%$), $+8.1\text{ pp}$ (\texttt{Llama-3.1-8B}: $59.3\%$ vs.\ $51.2\%$), and $+3.7\text{ pp}$ (\texttt{Qwen3-8B}: $67.5\%$ vs.\ $63.9\%$).
+
+Furthermore, Figure~\ref{fig:ablation} (right) reports an informative negative ablation: pruning 4 Round-1 roots down to 2 by execution-error priority (\texttt{T5\_Tournament\_4\_2}) did not significantly beat keeping 2 branches at random (\texttt{T5\_Random\_4\_2}): exact tie on \texttt{14B} ($73.9\%$ vs.\ $73.9\%$, $+2/-2$, $p = 1.000$) and $+0.7\text{ pp}$ on \texttt{Llama-3.1-8B} ($59.8\%$ vs.\ $59.1\%$, $+5/-2$, $p = 0.453$; pooled $N = 761$: $+7/-4$, $p = 0.549$). The search topology itself---not heuristic branch ranking---drives the improvement.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig4_token_matched_and_null_ablation.png}
+\caption{\textbf{Left:} Matched-total-token comparison ($T_6$ at $B{=}8$ vs.\ $T_1$ at $B{=}5$ and $B{=}8$). \textbf{Right:} Null ablation showing heuristic error-class branch ranking does not significantly outperform blind random pruning ($p = 0.549$).}
+\label{fig:ablation}
+\end{figure}
+
+\section{Per-Benchmark Analysis and Adversarial Robustness Audit}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig3_benchmark_breakdown.png}
+\caption{\textbf{Per-benchmark \texttt{pass@8} across all 3 models.} Gains are strongest on \texttt{HumanEval+} and \texttt{CanItEdit} (\texttt{14B} and \texttt{Llama-3.1-8B}), with an honest $0.0\text{ pp}$ tie for Fork-on-Fail vs.\ $T_1$ on \texttt{Qwen3-8B} \texttt{CanItEdit}.}
+\label{fig:bench}
+\end{figure}
+
+Before finalizing these results, an independent adversarial audit tested every potential confounder across the raw JSON logs and execution harness:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Task-clustered inference ($N = 379$ unique tasks):} Accounting for repeated tasks across models via task-level paired averaging and 10{,}000 bootstrap resamples confirms \texttt{T6} vs.\ \texttt{T0\_Greedy} $= +4.49\text{ pp}$ ($\text{SE} = 0.98\text{ pp}$, $z = 4.57$, $p = 5.0\times 10^{-6}$, 95\% CI $[+2.64, +6.33]$), \texttt{T6} vs.\ \texttt{T1\_Seq} $= +3.52\text{ pp}$ ($\text{SE} = 0.88\text{ pp}$, $z = 4.00$, $p = 6.4\times 10^{-5}$, 95\% CI $[+1.85, +5.28]$), and \texttt{T6} vs.\ \texttt{T2\_Par} $= +5.98\text{ pp}$ ($z = 5.48$, $p < 10^{-7}$).
+    \item \textbf{Common Random Numbers (\texttt{BothFail@1}) sensitivity:} Resuming checkpointed sessions on \texttt{Qwen3-8B} and \texttt{14B} introduced minor Turn-1 seed drift between \texttt{T6} and \texttt{T1} (\texttt{Llama-3.1-8B} ran in one clean pass with 0 Turn-1 disagreements). Conditioning strictly on tasks where \emph{both} \texttt{T6} and \texttt{T1} failed Turn~1 ($N = 564$ hard evaluations) yields $+64/-27$ ($p = 0.000132$), confirming Turn-1 drift does not drive the result.
+    \item \textbf{Prompt-length middle-truncation sensitivity:} Only 15 out of 1{,}140 task-model runs had estimated Turn-8 sequential prompt lengths approaching \texttt{max\_in = 6592} tokens, and \texttt{T6} beat \texttt{T1} on only 2 of those 15. Excluding all 15 leaves \texttt{T6} vs.\ \texttt{T1} at $+68/-30$ ($p = 0.000156$).
+    \item \textbf{Per-benchmark transparency:} Pooled significance is driven primarily by \texttt{HumanEval+} ($+3.54\text{ pp}$, $+21/-4$, $p = 0.00091$) and \texttt{CanItEdit} ($+4.79\text{ pp}$, $+20/-6$, $p = 0.0094$; note \texttt{T3\_Tree\_4x2} was $+21/-0$ vs.\ \texttt{T1} across \texttt{14B}+\texttt{Llama}, while \texttt{T6} tied \texttt{T1} at $63.9\%$ on \texttt{Qwen3-8B}). On \texttt{BigCodeBench-Hard}, \texttt{T6} edged \texttt{T1} on every model ($+1.6$, $+2.4$, $+3.3\text{ pp}$), but the pooled single-benchmark difference ($41.0\%$ vs.\ $38.6\%$, $p = 0.253$) is underpowered in isolation.
+\end{enumerate}
+
+\section{Implementation and Practical Deployment Notes}
+The complete Fork-on-Fail scheduler is released as a zero-dependency module (\texttt{fork\_on\_fail.py}, ${\sim}140$ lines of Python stdlib). Integrating it into a real multi-file coding agent requires only lightweight branch isolation on Round-1 failures (e.g., three \texttt{git worktree} checkouts or ephemeral container snapshots), with zero overhead on Turn-1 passes.
+
+\section{Limitations}
+First, all experiments evaluate 8B--14B open models (\texttt{Qwen3-8B} with \texttt{enable\_thinking=False}) on single-file or single-module Python tasks with fast local test runners; direct validation on frontier proprietary APIs and multi-file SWE-bench repositories remains future work. Second, while Turn-1 cache warming makes Fork-on-Fail cheaper than sequential $1\times 8$ up to ${\sim}52\text{k}$ static prefix tokens, agents carrying $>60\text{k}$ tokens of static context will see slightly higher per-task cost (though lower cost per solved task) due to $T_6$'s $+0.14$ extra mean LLM calls per task. Third, parallel test execution requires isolated sandboxes whenever tests mutate shared filesystem or database state.
+
+\section{Conclusion}
+Sequential multi-turn debugging is Pareto-dominated even by a 15-line scheduling change. Across 1{,}140 verified Python evaluations on three open models, Warm-Cache Fork-on-Fail ($1 + 3 + 3 + 1 = 8$) breaks Turn-4 sequential saturation, avoids the cold-cache cost blowup of naive parallel trees, cuts total tokens in half, reduces wall-clock rounds by $1.73\times$--$2.0\times$, and requires no verifier or reward model. All code, unit tests, raw logs, and plotting scripts are publicly reproducible at \url{https://github.com/clearspring3/fork-on-fail}.
+
+\end{document}

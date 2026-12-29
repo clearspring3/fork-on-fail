@@ -64,6 +64,10 @@ def fork_on_fail(
                              Branch 1..W-1: fresh independent roots sampled at `temperature`
       - Round 3+         : Repair all surviving branches in parallel until `budget` is exhausted
                            or any branch passes the verifier.
+
+    The first verified answer in branch order wins, even if a sibling raises.
+    On success, branch_history holds the inputs to the winning round. Repair
+    prompts are prepared only if the round has no winner or callback error.
     """
     if budget < 1:
         raise ValueError("budget must be >= 1")
@@ -112,11 +116,17 @@ def fork_on_fail(
                 return bi, out, ok, err
 
             futures = [pool.submit(_run_branch, bi) for bi in active_ids]
-            results = [f.result() for f in futures]
-            calls += len(results)
+            calls += len(futures)
+            results = []
+            first_error = None
+            for future in futures:
+                try:
+                    results.append(future.result())
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
 
             for bi, out, ok, err in results:
-                last_sol, last_err = out, err
                 if ok:
                     return ForkResult(
                         passed=True,
@@ -127,6 +137,12 @@ def fork_on_fail(
                         last_error="",
                         branch_history=branches,
                     )
+
+            if first_error is not None:
+                raise first_error
+
+            for bi, out, ok, err in results:
+                last_sol, last_err = out, err
                 branches[bi] = branches[bi] + [
                     {"role": "assistant", "content": out},
                     {"role": "user", "content": error_prompt_fn(err)},
